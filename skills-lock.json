@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "antigravity-protocol": {
+      "commit": "edc1857c9862f4c81d456c242da90f376807cfb5",
+      "computedHash": "a842009bf7deb0815eae6a7ce6fc6b2a5a557563feb803ab311b671a4c056f50",
+      "skillPath": "antigravity2.0/SKILL.md",
+      "source": "Avinashhmavi/token_optimiser",
+      "sourceType": "github"
+    },
+    "ultimate-protocol-simulator": {
+      "commit": "edc1857c9862f4c81d456c242da90f376807cfb5",
+      "computedHash": "59e326f5d2fd8593c4c3250b9e083e19a3c5022f4ef9f5131b830660668b08fb",
+      "skillPath": "ultimate-protocol/SKILL.md",
+      "source": "Avinashhmavi/token_optimiser",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
