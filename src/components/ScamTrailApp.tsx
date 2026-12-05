@@ -5,7 +5,11 @@ import { analyseLocal } from '@/lib/engine/analyse';
 import { mergeAi } from '@/lib/engine/merge';
 import { PLAYBOOKS } from '@/lib/engine/playbooks';
 import { scoreToLevel } from '@/lib/engine/rules';
-import { buildTrail } from '@/lib/engine/trail';
+import {
+  buildTrail,
+  hashNormalizedText,
+  upsertTrailEvent,
+} from '@/lib/engine/trail';
 import { extractTextFromImage } from '@/lib/ocr/extractText';
 import { SAMPLE_CHAIN } from '@/lib/samples';
 import {
@@ -27,7 +31,7 @@ import type {
 import styles from './ScamTrailApp.module.css';
 
 const SIGNAL_LABELS: Record<SignalId, string> = {
-  authority_impersonation: 'Claims to be police, court, or government',
+  authority_impersonation: 'Claims official authority',
   legal_threat: 'Threatens arrest, warrant, or legal case',
   urgency: 'Pushes you to act immediately',
   secrecy_isolation: 'Tells you to keep it secret or stay on the call',
@@ -42,8 +46,16 @@ const SIGNAL_LABELS: Record<SignalId, string> = {
   account_block_threat: 'Claims your bank account, SIM, or PAN will be blocked',
 };
 
+const CHANNEL_LABELS: Record<Channel, string> = {
+  paste: 'Pasted',
+  share: 'Shared',
+  screenshot: 'Screenshot',
+  screen: 'Screen',
+  sample: 'Sample',
+};
+
 const LEVEL_META: Record<Level, { title: string; icon: string; className: string }> = {
-  high: { title: 'High risk', icon: '⛔', className: styles.verdictHigh },
+  high: { title: 'High risk', icon: '⚠️', className: styles.verdictHigh },
   caution: { title: 'Be careful', icon: '⚠️', className: styles.verdictCaution },
   no_known_signs: { title: 'No known scam signs', icon: 'ℹ️', className: styles.verdictClear },
 };
@@ -75,6 +87,8 @@ export default function ScamTrailApp() {
   const [inputText, setInputText] = useState('');
   const [dontUseAi, setDontUseAi] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
+  const [isInputCollapsed, setIsInputCollapsed] = useState(false);
+  const [confirmDeleteHistory, setConfirmDeleteHistory] = useState(false);
   const [ocrStatus, setOcrStatus] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
@@ -87,12 +101,23 @@ export default function ScamTrailApp() {
 
   const aiCacheRef = useRef<Map<string, AiAssessment | null>>(new Map());
   const mountedRef = useRef(true);
+  const resultRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  const focusResult = useCallback(() => {
+    requestAnimationFrame(() => {
+      const el = resultRef.current;
+      if (!el) return;
+      el.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      el.focus?.({ preventScroll: true });
+    });
   }, []);
 
   const runCheck = useCallback(
@@ -105,42 +130,54 @@ export default function ScamTrailApp() {
 
       setStatusNote(null);
       setShareStatus(null);
+      setConfirmDeleteHistory(false);
       setIsChecking(true);
 
       const baseHistory = currentHistory ?? (await loadTrailEvents());
       const local = analyseLocal(trimmed);
+      const textHash = hashNormalizedText(local.redactedText);
       const id =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `evt-${Date.now()}`;
       const createdAt = Date.now();
 
-      const initialEvent: TrailEvent = {
+      const candidateEvent: TrailEvent = {
         id,
         createdAt,
         channel,
         redactedText: local.redactedText,
+        textHash,
         entities: local.entities,
         analysis: local.analysis,
       };
 
+      const firstUpsert = upsertTrailEvent(baseHistory, candidateEvent);
+      const initialEvent = firstUpsert.event;
       const initialTrail = buildTrail(initialEvent, baseHistory);
+
       if (mountedRef.current) {
+        setIsInputCollapsed(true);
+        setHistory(firstUpsert.history);
         setResult({
           event: initialEvent,
           trail: initialTrail,
           aiNote: dontUseAi ? 'Checked on your device. AI check is turned off.' : 'Checking with AI...',
         });
+        focusResult();
       }
+
+      await saveTrailEvent(initialEvent);
 
       let finalAnalysis: Analysis = local.analysis;
       let aiNote: string | null = dontUseAi ? 'Checked on your device. AI check is turned off.' : null;
+      const hasLink = local.entities.domains.length > 0;
 
       if (!dontUseAi) {
-        const cacheKey = local.redactedText;
+        const cacheKey = textHash;
         if (aiCacheRef.current.has(cacheKey)) {
           const cached = aiCacheRef.current.get(cacheKey) ?? null;
-          finalAnalysis = mergeAi(local.analysis, cached);
+          finalAnalysis = mergeAi(local.analysis, cached, [trimmed, local.redactedText], hasLink);
           aiNote = cached ? null : 'Checked on your device (AI unavailable right now).';
         } else {
           try {
@@ -155,7 +192,12 @@ export default function ScamTrailApp() {
             if (res.ok) {
               const data = (await res.json()) as { ai: AiAssessment | null; reason?: string };
               aiCacheRef.current.set(cacheKey, data.ai);
-              finalAnalysis = mergeAi(local.analysis, data.ai);
+              finalAnalysis = mergeAi(
+                local.analysis,
+                data.ai,
+                [trimmed, local.redactedText],
+                hasLink,
+              );
               if (!data.ai) {
                 aiNote = 'Checked on your device (AI unavailable right now).';
               }
@@ -168,17 +210,18 @@ export default function ScamTrailApp() {
         }
       }
 
-      const finalEvent: TrailEvent = {
+      const finalCandidate: TrailEvent = {
         ...initialEvent,
         analysis: finalAnalysis,
       };
-      const finalTrail = buildTrail(finalEvent, baseHistory);
+      const finalUpsert = upsertTrailEvent(firstUpsert.history, finalCandidate);
+      const finalEvent = finalUpsert.event;
+      const finalTrail = buildTrail(finalEvent, finalUpsert.history);
 
       await saveTrailEvent(finalEvent);
-      const updatedHistory = [...baseHistory, finalEvent];
 
       if (mountedRef.current) {
-        setHistory(updatedHistory);
+        setHistory(finalUpsert.history);
         setResult({
           event: finalEvent,
           trail: finalTrail,
@@ -187,7 +230,7 @@ export default function ScamTrailApp() {
         setIsChecking(false);
       }
     },
-    [dontUseAi],
+    [dontUseAi, focusResult],
   );
 
   useEffect(() => {
@@ -252,6 +295,13 @@ export default function ScamTrailApp() {
     await runCheck(inputText, 'paste');
   };
 
+  const handleExpandInput = () => {
+    setIsInputCollapsed(false);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  };
+
   const handleScreenshotChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -276,9 +326,8 @@ export default function ScamTrailApp() {
   const handleLoadSample = async () => {
     setStatusNote(null);
     await deleteSampleTrailEvents();
-    const current = await loadTrailEvents();
+    let current = await loadTrailEvents();
     const now = Date.now();
-    const sampleEvents: TrailEvent[] = [];
 
     for (let i = 0; i < SAMPLE_CHAIN.length - 1; i++) {
       const item = SAMPLE_CHAIN[i];
@@ -288,18 +337,19 @@ export default function ScamTrailApp() {
         createdAt: now + item.offsetMs,
         channel: 'sample',
         redactedText: local.redactedText,
+        textHash: hashNormalizedText(local.redactedText),
         entities: local.entities,
         analysis: local.analysis,
       };
-      await saveTrailEvent(evt);
-      sampleEvents.push(evt);
+      const upserted = upsertTrailEvent(current, evt);
+      current = upserted.history;
+      await saveTrailEvent(upserted.event);
     }
 
     const lastSample = SAMPLE_CHAIN[SAMPLE_CHAIN.length - 1];
     setInputText(lastSample.text);
-    const updatedBase = [...current, ...sampleEvents];
-    setHistory(updatedBase);
-    await runCheck(lastSample.text, 'sample', updatedBase);
+    setHistory(current);
+    await runCheck(lastSample.text, 'sample', current);
   };
 
   const handleRemoveSamples = async () => {
@@ -308,6 +358,7 @@ export default function ScamTrailApp() {
     setHistory(remaining);
     if (result?.event.channel === 'sample') {
       setResult(null);
+      setIsInputCollapsed(false);
       setInputText('');
     }
     setStatusNote('Sample messages removed.');
@@ -318,6 +369,8 @@ export default function ScamTrailApp() {
     aiCacheRef.current.clear();
     setHistory([]);
     setResult(null);
+    setIsInputCollapsed(false);
+    setConfirmDeleteHistory(false);
     setStatusNote('All local history deleted from this device.');
   };
 
@@ -378,7 +431,6 @@ export default function ScamTrailApp() {
       <header className={styles.header}>
         <div className={styles.brandRow}>
           <h1 className={styles.title}>ScamTrail</h1>
-          <span className={styles.badge}>Fraud Shield</span>
         </div>
         <p className={styles.subtitle}>
           Check suspicious messages, links, or screenshots. Connects linked approaches and tells you
@@ -387,50 +439,65 @@ export default function ScamTrailApp() {
       </header>
 
       <section className={styles.card} aria-label="Check a suspicious message">
-        <form onSubmit={handleFormSubmit}>
-          <label htmlFor="scam-input" className={styles.label}>
-            Paste a suspicious message, call summary, or link
-          </label>
-          <textarea
-            id="scam-input"
-            className={styles.textarea}
-            value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
-            placeholder="Example: FedEx parcel held at customs... or paste an SMS, WhatsApp text, or link"
-          />
-
+        {isInputCollapsed ? (
           <div className={styles.buttonRow}>
-            <button type="submit" className={styles.primaryBtn} disabled={isChecking}>
-              {isChecking ? 'Checking...' : 'Check this'}
+            <button type="button" className={styles.secondaryBtn} onClick={handleExpandInput}>
+              Check another
             </button>
-
-            <label className={`${styles.secondaryBtn} ${styles.fileLabel}`}>
-              <span>Upload screenshot</span>
-              <input
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                onChange={handleScreenshotChange}
-                className={styles.fileInput}
-                aria-label="Upload screenshot image"
-              />
+          </div>
+        ) : (
+          <form onSubmit={handleFormSubmit}>
+            <label htmlFor="scam-input" className={styles.label}>
+              Paste a suspicious message, call summary, or link
             </label>
-
-            <button type="button" className={styles.secondaryBtn} onClick={handleLoadSample}>
-              See an example
-            </button>
-          </div>
-
-          <div className={styles.toggleRow}>
-            <input
-              id="no-ai-toggle"
-              type="checkbox"
-              className={styles.checkbox}
-              checked={dontUseAi}
-              onChange={(e) => setDontUseAi(e.target.checked)}
+            <textarea
+              ref={inputRef}
+              id="scam-input"
+              className={styles.textarea}
+              value={inputText}
+              onChange={(e) => setInputText(e.target.value)}
+              placeholder="Example: FedEx parcel held at customs... or paste an SMS, WhatsApp text, or link"
             />
-            <label htmlFor="no-ai-toggle">Don&apos;t use AI (check on my device only)</label>
-          </div>
-        </form>
+
+            <div className={styles.buttonRow}>
+              <button type="submit" className={styles.primaryBtn} disabled={isChecking}>
+                {isChecking ? 'Checking...' : 'Check this'}
+              </button>
+
+              <label className={`${styles.secondaryBtn} ${styles.fileLabel}`}>
+                <span>Upload screenshot</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={handleScreenshotChange}
+                  className={styles.fileInput}
+                  aria-label="Upload screenshot image"
+                />
+              </label>
+
+              <button type="button" className={styles.secondaryBtn} onClick={handleLoadSample}>
+                See an example
+              </button>
+            </div>
+
+            <div className={styles.toggleRow}>
+              <input
+                id="no-ai-toggle"
+                type="checkbox"
+                className={styles.checkbox}
+                checked={dontUseAi}
+                onChange={(e) => setDontUseAi(e.target.checked)}
+              />
+              <label htmlFor="no-ai-toggle">Don&apos;t use AI (check on my device only)</label>
+            </div>
+
+            <p className={styles.privacyNote}>
+              Privacy: Phone numbers, OTPs, bank accounts, Aadhaar, PAN, and UPI IDs are removed on
+              your device first. Only redacted text is sent to Google&apos;s Gemini, whose free tier
+              may use it to improve products.
+            </p>
+          </form>
+        )}
 
         {ocrStatus && (
           <p className={styles.notice} role="status">
@@ -442,19 +509,17 @@ export default function ScamTrailApp() {
             {statusNote}
           </p>
         )}
-
-        <p className={styles.privacyNote}>
-          Privacy: Phone numbers, OTPs, bank accounts, Aadhaar, PAN, and UPI IDs are removed on your
-          device first. Only redacted text is sent to Google&apos;s Gemini, whose free tier may use
-          it to improve products.
-        </p>
       </section>
 
       <section aria-live="polite" aria-label="Analysis result">
         {result && (
           <>
             {/* 1. Level in words, icon and colour */}
-            <div className={`${styles.verdict} ${levelInfo.className}`}>
+            <div
+              ref={resultRef}
+              tabIndex={-1}
+              className={`${styles.verdict} ${levelInfo.className}`}
+            >
               <div className={styles.verdictHeader}>
                 <span aria-hidden="true">{levelInfo.icon}</span>
                 <h2 className={styles.verdictTitle}>{levelInfo.title}</h2>
@@ -467,6 +532,9 @@ export default function ScamTrailApp() {
                     }`
                   : ''}
               </p>
+              {result.event.analysis.explanation && (
+                <p className={styles.verdictExplanation}>{result.event.analysis.explanation}</p>
+              )}
               {result.aiNote && <p className={styles.verdictMeta}>{result.aiNote}</p>}
             </div>
 
@@ -487,6 +555,9 @@ export default function ScamTrailApp() {
                   Tell a family member
                 </button>
               )}
+              <p className={styles.telLine}>
+                Already paid or shared an OTP? <a href="tel:1930">Call 1930 now</a>.
+              </p>
               {shareStatus && (
                 <p className={styles.notice} role="status">
                   {shareStatus}
@@ -517,9 +588,6 @@ export default function ScamTrailApp() {
                   No common scam phrases were detected in this text.
                 </p>
               )}
-              {result.event.analysis.explanation && (
-                <p className={styles.privacyNote}>{result.event.analysis.explanation}</p>
-              )}
             </div>
 
             {/* 5. Trail: linked earlier items as a timeline */}
@@ -542,7 +610,7 @@ export default function ScamTrailApp() {
                     <li key={item.id} className={styles.trailItem}>
                       <div className={styles.trailMeta}>
                         <span>{formatTime(item.createdAt)}</span>
-                        <span className={styles.badge}>{item.channel}</span>
+                        <span className={styles.badge}>{CHANNEL_LABELS[item.channel]}</span>
                         <span className={styles.badge}>{LEVEL_META[item.analysis.level].title}</span>
                       </div>
                       <p className={styles.trailSnippet}>{item.redactedText.slice(0, 140)}</p>
@@ -551,7 +619,7 @@ export default function ScamTrailApp() {
                   <li className={styles.trailItem}>
                     <div className={styles.trailMeta}>
                       <span>Now</span>
-                      <span className={styles.badge}>{result.event.channel}</span>
+                      <span className={styles.badge}>{CHANNEL_LABELS[result.event.channel]}</span>
                       <span className={styles.badge}>{levelInfo.title}</span>
                     </div>
                     <p className={styles.trailSnippet}>
@@ -564,19 +632,42 @@ export default function ScamTrailApp() {
                   No earlier messages on this device match this sender, link, or story yet.
                 </p>
               )}
+
+              <div className={styles.trailFooter}>
+                {confirmDeleteHistory ? (
+                  <>
+                    <span>Delete all saved history on this device?</span>
+                    <button
+                      type="button"
+                      className={styles.dangerBtn}
+                      onClick={handleDeleteHistory}
+                    >
+                      Confirm delete
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.secondaryBtn}
+                      onClick={() => setConfirmDeleteHistory(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className={styles.dangerBtn}
+                    onClick={() => setConfirmDeleteHistory(true)}
+                  >
+                    Delete history
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* 6. Secondary actions */}
             <div className={styles.card}>
               <h3 className={styles.sectionHeading}>Other actions</h3>
               <div className={styles.buttonRow}>
-                <button
-                  type="button"
-                  className={styles.secondaryBtn}
-                  onClick={handleShareWithFamily}
-                >
-                  Tell family
-                </button>
                 <a href="tel:1930" className={styles.linkBtn}>
                   Call 1930
                 </a>
@@ -596,9 +687,6 @@ export default function ScamTrailApp() {
                 >
                   sancharsaathi.gov.in
                 </a>
-                <button type="button" className={styles.dangerBtn} onClick={handleDeleteHistory}>
-                  Delete history
-                </button>
               </div>
             </div>
           </>

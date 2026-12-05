@@ -6,7 +6,7 @@ import { runRules } from './rules';
 export function analyseLocal(text: string): LocalAnalysisResult {
   const entities = extractEntities(text);
   const redactedText = redactText(text);
-  const analysis = runRules(text);
+  const analysis = runRules(text, entities.domains);
 
   return {
     analysis,

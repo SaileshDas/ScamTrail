@@ -2,7 +2,18 @@ import type { AiAssessment, Analysis, Signal } from '../types';
 import { resolvePlaybookOutput } from './playbooks';
 import { scoreToLevel } from './rules';
 
-export function mergeAi(local: Analysis, ai: AiAssessment | null): Analysis {
+function isEvidenceInInput(evidence: string, inputTexts: string[]): boolean {
+  const needle = evidence.trim().toLowerCase();
+  if (!needle) return false;
+  return inputTexts.some((txt) => txt.toLowerCase().includes(needle));
+}
+
+export function mergeAi(
+  local: Analysis,
+  ai: AiAssessment | null,
+  inputTexts?: string | string[],
+  hasLink?: boolean,
+): Analysis {
   if (!ai) {
     return local;
   }
@@ -18,20 +29,41 @@ export function mergeAi(local: Analysis, ai: AiAssessment | null): Analysis {
   const playbook = preferAiPlaybook ? ai.playbook : local.playbook;
   const stageId = preferAiPlaybook ? ai.stageId : local.stageId;
 
+  const normalizedInputs =
+    inputTexts === undefined
+      ? null
+      : Array.isArray(inputTexts)
+        ? inputTexts
+        : [inputTexts];
+
+  const validAiSignals = ai.signals.filter((sig) => {
+    if (sig.id === 'suspicious_link' && hasLink === false) {
+      return false;
+    }
+    if (normalizedInputs !== null && !isEvidenceInInput(sig.evidence, normalizedInputs)) {
+      return false;
+    }
+    return true;
+  });
+
   const seenSignals = new Set<string>();
   const mergedSignals: Signal[] = [];
-  for (const sig of [...local.signals, ...ai.signals]) {
+  for (const sig of [...local.signals, ...validAiSignals]) {
     if (!seenSignals.has(sig.id)) {
       seenSignals.add(sig.id);
       mergedSignals.push(sig);
     }
   }
 
+  const resolvedHasLink =
+    hasLink !== undefined ? hasLink : mergedSignals.some((s) => s.id === 'suspicious_link');
+
   const resolved = resolvePlaybookOutput(
     playbook,
     stageId,
     level,
     mergedSignals.map((s) => s.id),
+    resolvedHasLink,
   );
 
   return {

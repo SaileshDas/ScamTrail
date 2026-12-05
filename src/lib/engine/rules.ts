@@ -1,4 +1,5 @@
 import type { Level, PlaybookId, Signal, SignalId } from '../types';
+import { extractEntities } from './entities';
 import { resolvePlaybookOutput } from './playbooks';
 
 export const SIGNAL_WEIGHTS: Record<SignalId, number> = {
@@ -194,7 +195,7 @@ export function scoreToLevel(score: number): Level {
   return 'no_known_signs';
 }
 
-export function detectSignals(text: string): Signal[] {
+export function detectSignals(text: string, extractedDomains?: string[]): Signal[] {
   const signals: Signal[] = [];
   const hasNegatedCredential = NEGATION_CREDENTIAL_REGEX.test(text);
 
@@ -208,9 +209,12 @@ export function detectSignals(text: string): Signal[] {
     }
   }
 
-  const badLink = detectSuspiciousLink(text);
-  if (badLink) {
-    signals.push({ id: 'suspicious_link', evidence: badLink });
+  const domains = extractedDomains ?? extractEntities(text).domains;
+  if (domains.length > 0) {
+    const badLink = detectSuspiciousLink(text);
+    if (badLink) {
+      signals.push({ id: 'suspicious_link', evidence: badLink });
+    }
   }
 
   return signals;
@@ -291,12 +295,20 @@ export function classifyPlaybook(
   return { playbook: 'unknown', stageId: null };
 }
 
-export function runRules(text: string) {
-  const signals = detectSignals(text);
+export function runRules(text: string, extractedDomains?: string[]) {
+  const domains = extractedDomains ?? extractEntities(text).domains;
+  const signals = detectSignals(text, domains);
   const score = computeScore(signals);
   const level = scoreToLevel(score);
   const { playbook, stageId } = classifyPlaybook(text, signals);
-  const resolved = resolvePlaybookOutput(playbook, stageId, level, signals.map((s) => s.id));
+  const hasLink = domains.length > 0;
+  const resolved = resolvePlaybookOutput(
+    playbook,
+    stageId,
+    level,
+    signals.map((s) => s.id),
+    hasLink,
+  );
 
   return {
     score,

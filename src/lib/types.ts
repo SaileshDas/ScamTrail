@@ -62,6 +62,7 @@ export interface TrailEvent {
   createdAt: number;
   channel: Channel;
   redactedText: string;
+  textHash?: string;
   entities: Entities;
   analysis: Analysis;
 }

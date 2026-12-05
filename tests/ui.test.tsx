@@ -31,7 +31,9 @@ describe('ScamTrailApp UI', () => {
       expect(liveRegion).toHaveAttribute('aria-live', 'polite');
       expect(screen.getByRole('heading', { name: /high risk/i })).toBeInTheDocument();
       expect(screen.getByText(/do this now/i)).toBeInTheDocument();
+      expect(screen.getByText(/already paid or shared an otp/i)).toBeInTheDocument();
       expect(screen.getByText(/what they may ask next/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /check another/i })).toBeInTheDocument();
     });
 
     vi.unstubAllGlobals();

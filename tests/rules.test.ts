@@ -65,6 +65,16 @@ describe('rules engine - scam fixtures', () => {
     expect(res.analysis.level).toBe('high');
     expect(res.analysis.signals.some((s) => s.id === 'suspicious_link')).toBe(true);
   });
+
+  it('9. never emits suspicious_link or says "tap links" when no URL or domain is present', () => {
+    const res = analyseLocal(
+      'Dear customer, your SBI account will be blocked today. Share your OTP and PIN immediately.',
+    );
+    expect(res.entities.domains).toHaveLength(0);
+    expect(res.analysis.signals.some((s) => s.id === 'suspicious_link')).toBe(false);
+    expect(res.analysis.action.toLowerCase()).not.toContain('tap any link');
+    expect(res.analysis.action.toLowerCase()).not.toContain('tap links');
+  });
 });
 
 describe('rules engine - legitimate fixtures stay below 30', () => {

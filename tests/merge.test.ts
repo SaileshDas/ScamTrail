@@ -44,4 +44,27 @@ describe('mergeAi', () => {
     expect(merged.playbook).toBe('job_task');
     expect(merged.nextMove).toContain('deposit');
   });
+
+  it('discards AI signals whose evidence is not in the input and avoids tap links when no link exists', () => {
+    const input = 'Your SBI account will be blocked today. Share your OTP immediately.';
+    const local = runRules(input, []);
+    const ai: AiAssessment = {
+      risk: 85,
+      playbook: 'kyc_bank',
+      stageId: 'link',
+      signals: [
+        { id: 'suspicious_link', evidence: 'https://fake-sbi.example' },
+        { id: 'urgency', evidence: 'immediately' },
+        { id: 'remote_access_app', evidence: 'AnyDesk' },
+      ],
+      explanation: 'Urgent bank KYC threat.',
+    };
+
+    const merged = mergeAi(local, ai, [input], false);
+    expect(merged.signals.some((s) => s.id === 'suspicious_link')).toBe(false);
+    expect(merged.signals.some((s) => s.id === 'remote_access_app')).toBe(false);
+    expect(merged.signals.some((s) => s.id === 'urgency')).toBe(true);
+    expect(merged.action.toLowerCase()).not.toContain('tap any link');
+    expect(merged.action.toLowerCase()).not.toContain('tap links');
+  });
 });
