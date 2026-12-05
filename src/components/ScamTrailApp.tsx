@@ -1,10 +1,11 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { analyseLocal } from '@/lib/engine/analyse';
 import { mergeAi } from '@/lib/engine/merge';
 import { PLAYBOOKS } from '@/lib/engine/playbooks';
-import { scoreToLevel } from '@/lib/engine/rules';
+import { isOfficialDomain, scoreToLevel } from '@/lib/engine/rules';
 import {
   buildTrail,
   hashNormalizedText,
@@ -24,27 +25,17 @@ import type {
   Analysis,
   Channel,
   Level,
-  SignalId,
   TrailEvent,
   TrailResult,
 } from '@/lib/types';
+import MarkedMessage from './MarkedMessage';
+import ScamRoute from './ScamRoute';
 import styles from './ScamTrailApp.module.css';
 
-const SIGNAL_LABELS: Record<SignalId, string> = {
-  authority_impersonation: 'Claims official authority',
-  legal_threat: 'Threatens arrest, warrant, or legal case',
-  urgency: 'Pushes you to act immediately',
-  secrecy_isolation: 'Tells you to keep it secret or stay on the call',
-  payment_request: 'Asks you to transfer or pay money',
-  credential_request: 'Asks for OTP, PIN, password, or card details',
-  remote_access_app: 'Asks you to install a screen-sharing app',
-  suspicious_link: 'Contains a suspicious or lookalike link',
-  apk_download: 'Asks you to download an APK app file',
-  upfront_fee: 'Asks for a fee or deposit first',
-  unrealistic_return: 'Promises guaranteed or unrealistic profits',
-  video_call_demand: 'Demands a video call for verification',
-  account_block_threat: 'Claims your bank account, SIM, or PAN will be blocked',
-};
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
 
 const CHANNEL_LABELS: Record<Channel, string> = {
   paste: 'Pasted',
@@ -54,10 +45,10 @@ const CHANNEL_LABELS: Record<Channel, string> = {
   sample: 'Sample',
 };
 
-const LEVEL_META: Record<Level, { title: string; icon: string; className: string }> = {
-  high: { title: 'High risk', icon: '⚠️', className: styles.verdictHigh },
-  caution: { title: 'Be careful', icon: '⚠️', className: styles.verdictCaution },
-  no_known_signs: { title: 'No known scam signs', icon: 'ℹ️', className: styles.verdictClear },
+const LEVEL_META: Record<Level, { title: string; bandClass: string }> = {
+  high: { title: 'High risk', bandClass: styles.verdictDanger },
+  caution: { title: 'Be careful', bandClass: styles.verdictCaution },
+  no_known_signs: { title: 'No known scam signs', bandClass: styles.verdictNeutral },
 };
 
 function combineSharedText(title: string, text: string, url: string): string {
@@ -83,12 +74,84 @@ function formatTime(ts: number): string {
   }
 }
 
+function describeLinkReason(current: TrailEvent, earlier: TrailEvent): string {
+  if (current.entities.phones.some((p) => earlier.entities.phones.includes(p))) {
+    return 'Linked by same phone number';
+  }
+  if (current.entities.upiIds.some((u) => earlier.entities.upiIds.includes(u))) {
+    return 'Linked by same UPI ID';
+  }
+  const nonOfficial = current.entities.domains.filter((d) => !isOfficialDomain(d));
+  if (nonOfficial.some((d) => earlier.entities.domains.includes(d))) {
+    return 'Linked by same web link';
+  }
+  if (
+    current.entities.claimedOrg &&
+    earlier.entities.claimedOrg &&
+    current.entities.claimedOrg === earlier.entities.claimedOrg
+  ) {
+    return `Both claim to be ${current.entities.claimedOrg}`;
+  }
+  return 'Courier alert escalating to fake police';
+}
+
+function BrandMark() {
+  return (
+    <svg width="28" height="14" viewBox="0 0 28 14" fill="none" aria-hidden="true">
+      <line x1="4" y1="7" x2="24" y2="7" stroke="#c9d1dc" strokeWidth="2.5" />
+      <circle cx="4" cy="7" r="3.5" fill="#ffffff" />
+      <circle cx="14" cy="7" r="3.5" fill="#ffffff" />
+      <circle cx="24" cy="7" r="3.5" fill="#b3261e" />
+    </svg>
+  );
+}
+
+function VerdictIcon({ level }: { level: Level }) {
+  if (level === 'no_known_signs') {
+    return (
+      <svg width="32" height="32" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2.2" />
+        <line x1="12" y1="10" x2="12" y2="16" stroke="currentColor" strokeWidth="2.2" />
+        <circle cx="12" cy="7" r="1.2" fill="currentColor" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="32" height="32" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 3L22 20H2L12 3Z"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinejoin="round"
+      />
+      <line x1="12" y1="9" x2="12" y2="14" stroke="currentColor" strokeWidth="2.2" />
+      <circle cx="12" cy="17" r="1.2" fill="currentColor" />
+    </svg>
+  );
+}
+
+function ChevronIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M9 6L15 12L9 18"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export default function ScamTrailApp() {
   const [inputText, setInputText] = useState('');
   const [dontUseAi, setDontUseAi] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
+  const [isCheckingAi, setIsCheckingAi] = useState(false);
   const [isInputCollapsed, setIsInputCollapsed] = useState(false);
   const [confirmDeleteHistory, setConfirmDeleteHistory] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [ocrStatus, setOcrStatus] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
@@ -101,7 +164,7 @@ export default function ScamTrailApp() {
 
   const aiCacheRef = useRef<Map<string, AiAssessment | null>>(new Map());
   const mountedRef = useRef(true);
-  const resultRef = useRef<HTMLDivElement | null>(null);
+  const verdictRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
@@ -111,9 +174,19 @@ export default function ScamTrailApp() {
     };
   }, []);
 
-  const focusResult = useCallback(() => {
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    return () => window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+  }, []);
+
+  const focusVerdict = useCallback(() => {
     requestAnimationFrame(() => {
-      const el = resultRef.current;
+      const el = verdictRef.current;
       if (!el) return;
       el.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
       el.focus?.({ preventScroll: true });
@@ -159,18 +232,21 @@ export default function ScamTrailApp() {
       if (mountedRef.current) {
         setIsInputCollapsed(true);
         setHistory(firstUpsert.history);
+        setIsCheckingAi(!dontUseAi);
         setResult({
           event: initialEvent,
           trail: initialTrail,
-          aiNote: dontUseAi ? 'Checked on your device. AI check is turned off.' : 'Checking with AI...',
+          aiNote: dontUseAi ? 'Checked on your device. AI check is turned off.' : null,
         });
-        focusResult();
+        focusVerdict();
       }
 
       await saveTrailEvent(initialEvent);
 
       let finalAnalysis: Analysis = local.analysis;
-      let aiNote: string | null = dontUseAi ? 'Checked on your device. AI check is turned off.' : null;
+      let aiNote: string | null = dontUseAi
+        ? 'Checked on your device. AI check is turned off.'
+        : null;
       const hasLink = local.entities.domains.length > 0;
 
       if (!dontUseAi) {
@@ -227,10 +303,11 @@ export default function ScamTrailApp() {
           trail: finalTrail,
           aiNote,
         });
+        setIsCheckingAi(false);
         setIsChecking(false);
       }
     },
-    [dontUseAi, focusResult],
+    [dontUseAi, focusVerdict],
   );
 
   useEffect(() => {
@@ -238,7 +315,7 @@ export default function ScamTrailApp() {
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {
-        // Service worker registration optional in unsupported contexts
+        // Service worker registration optional
       });
     }
 
@@ -300,6 +377,13 @@ export default function ScamTrailApp() {
     requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
+  };
+
+  const handleInstallClick = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    await installPrompt.userChoice;
+    setInstallPrompt(null);
   };
 
   const handleScreenshotChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -396,7 +480,7 @@ export default function ScamTrailApp() {
         setShareStatus('Shared warning.');
         return;
       } catch {
-        // User cancelled or share failed; fall back to clipboard
+        // User cancelled or share failed
       }
     }
 
@@ -413,10 +497,7 @@ export default function ScamTrailApp() {
   };
 
   const hasSamples = history.some((h) => h.channel === 'sample');
-
-  const effectiveScore = result
-    ? Math.max(result.event.analysis.score, result.trail.score)
-    : 0;
+  const effectiveScore = result ? Math.max(result.event.analysis.score, result.trail.score) : 0;
   const effectiveLevel: Level = result ? scoreToLevel(effectiveScore) : 'no_known_signs';
   const levelInfo = LEVEL_META[effectiveLevel];
   const needsUrgent1930 =
@@ -425,281 +506,331 @@ export default function ScamTrailApp() {
     result.event.analysis.signals.some(
       (s) => s.id === 'payment_request' || s.id === 'upfront_fee',
     );
+  const showMobileBar = Boolean(result && effectiveLevel === 'high');
 
   return (
-    <main className={styles.container}>
+    <div className={`${styles.page} ${showMobileBar ? styles.pageWithMobileBar : ''}`}>
       <header className={styles.header}>
-        <div className={styles.brandRow}>
-          <h1 className={styles.title}>ScamTrail</h1>
+        <div className={styles.headerInner}>
+          <Link href="/" className={styles.wordmark}>
+            <BrandMark />
+            <span>ScamTrail</span>
+          </Link>
+          <a href="tel:1930" className={styles.headerCall}>
+            Call 1930
+          </a>
         </div>
-        <p className={styles.subtitle}>
-          Check suspicious messages, links, or screenshots. Connects linked approaches and tells you
-          what to do next.
-        </p>
       </header>
 
-      <section className={styles.card} aria-label="Check a suspicious message">
+      <main>
         {isInputCollapsed ? (
-          <div className={styles.buttonRow}>
-            <button type="button" className={styles.secondaryBtn} onClick={handleExpandInput}>
-              Check another
-            </button>
+          <div className={styles.collapsedBar}>
+            <div className={styles.inner}>
+              <button type="button" className={styles.secondaryBtn} onClick={handleExpandInput}>
+                Check another message
+              </button>
+            </div>
           </div>
         ) : (
-          <form onSubmit={handleFormSubmit}>
-            <label htmlFor="scam-input" className={styles.label}>
-              Paste a suspicious message, call summary, or link
-            </label>
-            <textarea
-              ref={inputRef}
-              id="scam-input"
-              className={styles.textarea}
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              placeholder="Example: FedEx parcel held at customs... or paste an SMS, WhatsApp text, or link"
-            />
-
-            <div className={styles.buttonRow}>
-              <button type="submit" className={styles.primaryBtn} disabled={isChecking}>
-                {isChecking ? 'Checking...' : 'Check this'}
-              </button>
-
-              <label className={`${styles.secondaryBtn} ${styles.fileLabel}`}>
-                <span>Upload screenshot</span>
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={handleScreenshotChange}
-                  className={styles.fileInput}
-                  aria-label="Upload screenshot image"
-                />
-              </label>
-
-              <button type="button" className={styles.secondaryBtn} onClick={handleLoadSample}>
-                See an example
-              </button>
-            </div>
-
-            <div className={styles.toggleRow}>
-              <input
-                id="no-ai-toggle"
-                type="checkbox"
-                className={styles.checkbox}
-                checked={dontUseAi}
-                onChange={(e) => setDontUseAi(e.target.checked)}
-              />
-              <label htmlFor="no-ai-toggle">Don&apos;t use AI (check on my device only)</label>
-            </div>
-
-            <p className={styles.privacyNote}>
-              Privacy: Phone numbers, OTPs, bank accounts, Aadhaar, PAN, and UPI IDs are removed on
-              your device first. Only redacted text is sent to Google&apos;s Gemini, whose free tier
-              may use it to improve products.
-            </p>
-          </form>
-        )}
-
-        {ocrStatus && (
-          <p className={styles.notice} role="status">
-            {ocrStatus}
-          </p>
-        )}
-        {statusNote && (
-          <p className={styles.notice} role="status">
-            {statusNote}
-          </p>
-        )}
-      </section>
-
-      <section aria-live="polite" aria-label="Analysis result">
-        {result && (
           <>
-            {/* 1. Level in words, icon and colour */}
-            <div
-              ref={resultRef}
-              tabIndex={-1}
-              className={`${styles.verdict} ${levelInfo.className}`}
-            >
-              <div className={styles.verdictHeader}>
-                <span aria-hidden="true">{levelInfo.icon}</span>
-                <h2 className={styles.verdictTitle}>{levelInfo.title}</h2>
+            <section className={styles.inkBand} aria-label="Check a suspicious message">
+              <div className={styles.inner}>
+                <h1 className={styles.homeHeadline}>Got a message that worries you?</h1>
+                <p className={styles.homeSub}>Check it before you pay, click or reply.</p>
+
+                <form onSubmit={handleFormSubmit}>
+                  <label htmlFor="scam-input" className={styles.srLabel}>
+                    Paste the message or link here
+                  </label>
+                  <textarea
+                    ref={inputRef}
+                    id="scam-input"
+                    className={styles.textarea}
+                    value={inputText}
+                    onChange={(e) => setInputText(e.target.value)}
+                    placeholder="Paste the message or link here"
+                  />
+
+                  <button type="submit" className={styles.primaryBtn} disabled={isChecking}>
+                    {isChecking ? 'Checking...' : 'Check this message'}
+                  </button>
+
+                  <div className={styles.tertiaryRow}>
+                    <label className={`${styles.tertiaryBtnInk} ${styles.fileLabel}`}>
+                      <span>Upload a screenshot</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        onChange={handleScreenshotChange}
+                        className={styles.fileInput}
+                        aria-label="Upload screenshot image"
+                      />
+                    </label>
+
+                    <button
+                      type="button"
+                      className={styles.tertiaryBtnInk}
+                      onClick={handleLoadSample}
+                    >
+                      See an example
+                    </button>
+                  </div>
+                </form>
+
+                {ocrStatus && (
+                  <p className={styles.notice} role="status">
+                    {ocrStatus}
+                  </p>
+                )}
+                {statusNote && (
+                  <p className={styles.notice} role="status">
+                    {statusNote}
+                  </p>
+                )}
               </div>
-              <p className={styles.verdictMeta}>
-                Pattern: {PLAYBOOKS[result.event.analysis.playbook].label}
-                {result.trail.linked.length > 0
-                  ? ` · Linked with ${result.trail.linked.length} earlier ${
-                      result.trail.linked.length === 1 ? 'message' : 'messages'
-                    }`
-                  : ''}
-              </p>
-              {result.event.analysis.explanation && (
-                <p className={styles.verdictExplanation}>{result.event.analysis.explanation}</p>
-              )}
-              {result.aiNote && <p className={styles.verdictMeta}>{result.aiNote}</p>}
-            </div>
+            </section>
 
-            {/* 2. Do this now: one sentence, one primary button */}
-            <div className={styles.card}>
-              <h3 className={styles.sectionHeading}>Do this now</h3>
-              <p className={styles.actionText}>{result.event.analysis.action}</p>
-              {needsUrgent1930 ? (
-                <a href="tel:1930" className={styles.dangerBtn}>
-                  Call 1930 now
-                </a>
-              ) : (
-                <button
-                  type="button"
-                  className={styles.primaryBtn}
-                  onClick={handleShareWithFamily}
-                >
-                  Tell a family member
-                </button>
-              )}
-              <p className={styles.telLine}>
-                Already paid or shared an OTP? <a href="tel:1930">Call 1930 now</a>.
-              </p>
-              {shareStatus && (
-                <p className={styles.notice} role="status">
-                  {shareStatus}
-                </p>
-              )}
-            </div>
+            <section className={styles.groundBand} aria-label="WhatsApp sharing and privacy">
+              <div className={styles.inner}>
+                <h2 className={styles.sectionHeading}>Check straight from WhatsApp</h2>
+                <ol className={styles.stepsList}>
+                  <li>Install ScamTrail</li>
+                  <li>Press Share on a message</li>
+                  <li>Pick ScamTrail</li>
+                </ol>
 
-            {/* 3. What they may ask next */}
-            <div className={styles.card}>
-              <h3 className={styles.sectionHeading}>What they may ask next</h3>
-              <p className={styles.trailSnippet}>{result.event.analysis.nextMove}</p>
-            </div>
-
-            {/* 4. Why: up to 4 detected signals with the matched phrase */}
-            <div className={styles.card}>
-              <h3 className={styles.sectionHeading}>Why</h3>
-              {result.event.analysis.signals.length > 0 ? (
-                <ul className={styles.signalList}>
-                  {result.event.analysis.signals.slice(0, 4).map((sig) => (
-                    <li key={sig.id}>
-                      {SIGNAL_LABELS[sig.id]}{' '}
-                      <span className={styles.evidence}>&ldquo;{sig.evidence}&rdquo;</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className={styles.trailSnippet}>
-                  No common scam phrases were detected in this text.
-                </p>
-              )}
-            </div>
-
-            {/* 5. Trail: linked earlier items as a timeline */}
-            <div className={styles.card}>
-              <div className={styles.brandRow}>
-                <h3 className={styles.sectionHeading}>Trail</h3>
-                {hasSamples && (
+                {installPrompt && (
                   <button
                     type="button"
                     className={styles.secondaryBtn}
-                    onClick={handleRemoveSamples}
+                    onClick={handleInstallClick}
                   >
-                    Remove samples
+                    Install app
                   </button>
                 )}
-              </div>
-              {result.trail.linked.length > 0 ? (
-                <ol className={styles.trailList}>
-                  {result.trail.linked.map((item) => (
-                    <li key={item.id} className={styles.trailItem}>
-                      <div className={styles.trailMeta}>
-                        <span>{formatTime(item.createdAt)}</span>
-                        <span className={styles.badge}>{CHANNEL_LABELS[item.channel]}</span>
-                        <span className={styles.badge}>{LEVEL_META[item.analysis.level].title}</span>
-                      </div>
-                      <p className={styles.trailSnippet}>{item.redactedText.slice(0, 140)}</p>
-                    </li>
-                  ))}
-                  <li className={styles.trailItem}>
-                    <div className={styles.trailMeta}>
-                      <span>Now</span>
-                      <span className={styles.badge}>{CHANNEL_LABELS[result.event.channel]}</span>
-                      <span className={styles.badge}>{levelInfo.title}</span>
-                    </div>
-                    <p className={styles.trailSnippet}>
-                      {result.event.redactedText.slice(0, 140)}
-                    </p>
-                  </li>
-                </ol>
-              ) : (
-                <p className={styles.trailSnippet}>
-                  No earlier messages on this device match this sender, link, or story yet.
-                </p>
-              )}
 
-              <div className={styles.trailFooter}>
-                {confirmDeleteHistory ? (
-                  <>
-                    <span>Delete all saved history on this device?</span>
-                    <button
-                      type="button"
-                      className={styles.dangerBtn}
-                      onClick={handleDeleteHistory}
-                    >
-                      Confirm delete
-                    </button>
-                    <button
-                      type="button"
-                      className={styles.secondaryBtn}
-                      onClick={() => setConfirmDeleteHistory(false)}
-                    >
-                      Cancel
-                    </button>
-                  </>
-                ) : (
+                <div className={styles.switchRow}>
+                  <label htmlFor="no-ai-switch">
+                    Don&apos;t use AI (check on my device only)
+                  </label>
                   <button
+                    id="no-ai-switch"
                     type="button"
-                    className={styles.dangerBtn}
-                    onClick={() => setConfirmDeleteHistory(true)}
+                    role="switch"
+                    aria-checked={dontUseAi}
+                    className={styles.switchBtn}
+                    onClick={() => setDontUseAi((prev) => !prev)}
                   >
-                    Delete history
+                    <span className={styles.switchThumb} />
                   </button>
-                )}
-              </div>
-            </div>
+                </div>
 
-            {/* 6. Secondary actions */}
-            <div className={styles.card}>
-              <h3 className={styles.sectionHeading}>Other actions</h3>
-              <div className={styles.buttonRow}>
-                <a href="tel:1930" className={styles.linkBtn}>
-                  Call 1930
-                </a>
-                <a
-                  href="https://cybercrime.gov.in"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={styles.linkBtn}
-                >
-                  cybercrime.gov.in
-                </a>
-                <a
-                  href="https://sancharsaathi.gov.in"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={styles.linkBtn}
-                >
-                  sancharsaathi.gov.in
-                </a>
+                <p className={styles.privacyNote}>
+                  Phone numbers, OTPs, bank accounts, Aadhaar, PAN and UPI IDs are removed on your
+                  device first. Only redacted text is sent to Google&apos;s Gemini, whose free tier
+                  may use it to improve products.
+                </p>
               </div>
-            </div>
+            </section>
           </>
         )}
-      </section>
 
-      <footer className={styles.footerNote}>
-        <p>
-          <strong>Add to home screen:</strong> On Android Chrome, open the browser menu (⋮) and tap{' '}
-          <em>Add to home screen</em> or <em>Install app</em>. Then you can share directly from
-          WhatsApp or SMS to ScamTrail.
-        </p>
-      </footer>
-    </main>
+        <div aria-live="polite" aria-label="Analysis result">
+          {result && (
+            <>
+              <section
+                ref={verdictRef}
+                tabIndex={-1}
+                className={`${styles.verdictBand} ${levelInfo.bandClass}`}
+              >
+                <div className={styles.inner}>
+                  <div className={styles.verdictTop}>
+                    <VerdictIcon level={effectiveLevel} />
+                    <h2 className={styles.verdictTitle}>{levelInfo.title}</h2>
+                  </div>
+
+                  <p className={styles.verdictSub}>
+                    {result.event.analysis.explanation ||
+                      `Looks like a ${PLAYBOOKS[result.event.analysis.playbook].label.toLowerCase()}.`}
+                  </p>
+
+                  {isCheckingAi && (
+                    <p className={styles.loadingLine} role="status">
+                      Checking further...
+                    </p>
+                  )}
+                  {!isCheckingAi && result.aiNote && (
+                    <p className={styles.loadingLine}>{result.aiNote}</p>
+                  )}
+
+                  <div className={styles.actionBlock}>
+                    <h3 className={styles.actionLabel}>Do this now</h3>
+                    <p className={styles.actionSentence}>{result.event.analysis.action}</p>
+
+                    <div className={showMobileBar ? styles.hideOnMobile : undefined}>
+                      {needsUrgent1930 ? (
+                        <a href="tel:1930" className={styles.primaryBtn}>
+                          Call 1930 now
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          className={styles.primaryBtn}
+                          onClick={handleShareWithFamily}
+                        >
+                          Tell a family member
+                        </button>
+                      )}
+                    </div>
+
+                    <p className={styles.telLine}>
+                      Already paid or shared an OTP? <a href="tel:1930">Call 1930</a>
+                    </p>
+                    {shareStatus && (
+                      <p className={styles.notice} role="status">
+                        {shareStatus}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              <div className={styles.resultBody}>
+                <div className={styles.inner}>
+                  <ScamRoute
+                    playbook={result.event.analysis.playbook}
+                    stageId={result.event.analysis.stageId}
+                    level={effectiveLevel}
+                    nextMove={result.event.analysis.nextMove}
+                    signals={result.event.analysis.signals}
+                  />
+
+                  <MarkedMessage
+                    redactedText={result.event.redactedText}
+                    signals={result.event.analysis.signals}
+                    level={effectiveLevel}
+                  />
+
+                  {result.trail.linked.length > 0 && (
+                    <section className={styles.section} aria-label="Earlier messages">
+                      <h3 className={styles.sectionHeading}>Earlier messages</h3>
+                      <ol className={styles.routeList}>
+                        {result.trail.linked.map((item) => (
+                          <li key={item.id} className={styles.routeItem}>
+                            <span
+                              aria-hidden="true"
+                              className={`${styles.routeDot} ${styles.routeDotPast}`}
+                            />
+                            <div>
+                              <div className={styles.trailMeta}>
+                                {formatTime(item.createdAt)} · {CHANNEL_LABELS[item.channel]} ·{' '}
+                                {PLAYBOOKS[item.analysis.playbook].label}
+                              </div>
+                              <p className={styles.bodyText}>{item.redactedText.slice(0, 120)}</p>
+                              <p className={styles.trailReason}>
+                                {describeLinkReason(result.event, item)}
+                              </p>
+                            </div>
+                          </li>
+                        ))}
+                      </ol>
+
+                      {hasSamples && (
+                        <button
+                          type="button"
+                          className={styles.tertiaryBtn}
+                          onClick={handleRemoveSamples}
+                        >
+                          Remove sample messages
+                        </button>
+                      )}
+                    </section>
+                  )}
+
+                  <section className={styles.section} aria-label="Report this scam">
+                    <h3 className={styles.sectionHeading}>Report it</h3>
+                    <ul className={styles.reportList}>
+                      <li className={styles.reportRow}>
+                        <a href="tel:1930" className={styles.reportLink}>
+                          <span>Call 1930 (National Cyber Helpline)</span>
+                          <ChevronIcon />
+                        </a>
+                      </li>
+                      <li className={styles.reportRow}>
+                        <a
+                          href="https://cybercrime.gov.in"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={styles.reportLink}
+                        >
+                          <span>Report on cybercrime.gov.in</span>
+                          <ChevronIcon />
+                        </a>
+                      </li>
+                      <li className={styles.reportRow}>
+                        <a
+                          href="https://sancharsaathi.gov.in"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={styles.reportLink}
+                        >
+                          <span>Report on sancharsaathi.gov.in</span>
+                          <ChevronIcon />
+                        </a>
+                      </li>
+                    </ul>
+                  </section>
+
+                  <section className={styles.section} aria-label="History controls">
+                    {confirmDeleteHistory ? (
+                      <div className={styles.confirmRow}>
+                        <span>Delete all saved history on this device?</span>
+                        <button
+                          type="button"
+                          className={styles.dangerOutlineBtn}
+                          onClick={handleDeleteHistory}
+                        >
+                          Confirm delete
+                        </button>
+                        <button
+                          type="button"
+                          className={styles.secondaryBtn}
+                          onClick={() => setConfirmDeleteHistory(false)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className={styles.tertiaryBtn}
+                        onClick={() => setConfirmDeleteHistory(true)}
+                      >
+                        Delete my history
+                      </button>
+                    )}
+                  </section>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </main>
+
+      {showMobileBar && (
+        <div className={styles.mobileBar} role="region" aria-label="Quick safety actions">
+          <a href="tel:1930" className={styles.mobileDangerBtn}>
+            Call 1930
+          </a>
+          <button
+            type="button"
+            className={styles.mobileOutlineBtn}
+            onClick={handleShareWithFamily}
+          >
+            Tell family
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

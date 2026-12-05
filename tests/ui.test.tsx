@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import ScamTrailApp from '@/components/ScamTrailApp';
 
 describe('ScamTrailApp UI', () => {
-  it('announces result when user pastes a suspicious message and clicks Check this', async () => {
+  it('announces result, shows route and marked-up message, and collapses input', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
@@ -15,7 +15,7 @@ describe('ScamTrailApp UI', () => {
 
     render(<ScamTrailApp />);
 
-    const textarea = screen.getByLabelText(/paste a suspicious message/i);
+    const textarea = screen.getByLabelText(/paste the message or link here/i);
     fireEvent.change(textarea, {
       target: {
         value:
@@ -23,7 +23,7 @@ describe('ScamTrailApp UI', () => {
       },
     });
 
-    const button = screen.getByRole('button', { name: /check this/i });
+    const button = screen.getByRole('button', { name: /check this message/i });
     fireEvent.click(button);
 
     await waitFor(() => {
@@ -32,8 +32,9 @@ describe('ScamTrailApp UI', () => {
       expect(screen.getByRole('heading', { name: /high risk/i })).toBeInTheDocument();
       expect(screen.getByText(/do this now/i)).toBeInTheDocument();
       expect(screen.getByText(/already paid or shared an otp/i)).toBeInTheDocument();
-      expect(screen.getByText(/what they may ask next/i)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /check another/i })).toBeInTheDocument();
+      expect(screen.getByText(/you are here:/i)).toBeInTheDocument();
+      expect(screen.getByText(/what gave it away/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /check another message/i })).toBeInTheDocument();
     });
 
     vi.unstubAllGlobals();
